@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from html import escape
 from pathlib import Path
 from typing import Iterable
 from zipfile import ZipFile
@@ -8,6 +9,7 @@ from zipfile import ZipFile
 from lxml import etree
 
 from app.services.docx_formatting import StyleResolver, paragraph_alignment, paragraph_inline_html
+from app.services.docx_numbering import ListInfo, NumberingResolver
 from app.utils.strings import clean_word_text
 
 WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -46,6 +48,7 @@ class ParagraphBlock:
     image_relationship_ids: tuple[str, ...] = ()
     chart_relationship_ids: tuple[str, ...] = ()
     html: str = ""
+    list_info: ListInfo | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +72,16 @@ class TableBlock:
 
 
 DocumentBlock = ParagraphBlock | TableBlock
+
+
+def block_has_media(block: DocumentBlock) -> bool:
+    return bool(block.image_relationship_ids or block.chart_relationship_ids)
+
+
+@dataclass(frozen=True)
+class _DocxContext:
+    styles: StyleResolver
+    numbering: NumberingResolver
 
 
 @dataclass(frozen=True)
@@ -98,7 +111,11 @@ class DocxParser:
             document_root = etree.fromstring(archive.read("word/document.xml"))
             relationships = self._read_image_relationships(archive)
             chart_relationships = self._read_chart_relationships(archive)
-            resolver = StyleResolver.from_archive(archive)
+            styles_root = _read_part(archive, "word/styles.xml")
+            context = _DocxContext(
+                styles=StyleResolver(styles_root),
+                numbering=NumberingResolver(_read_part(archive, "word/numbering.xml"), styles_root),
+            )
             body = document_root.find("w:body", NS)
             if body is None:
                 return ParsedDocument(
@@ -108,7 +125,7 @@ class DocxParser:
                     chart_relationships=chart_relationships,
                 )
 
-            blocks = tuple(self._parse_body(body, resolver))
+            blocks = tuple(self._parse_body(body, context))
             return ParsedDocument(
                 path=docx_path,
                 blocks=blocks,
@@ -162,10 +179,10 @@ class DocxParser:
 
         return relationships
 
-    def _parse_body(self, body: etree._Element, resolver: StyleResolver) -> Iterable[DocumentBlock]:
+    def _parse_body(self, body: etree._Element, context: _DocxContext) -> Iterable[DocumentBlock]:
         index = 0
         for child in self._iter_content_children(body):
-            parsed = self._parse_block(child, index=index + 1, resolver=resolver)
+            parsed = self._parse_block(child, index=index + 1, context=context)
             if parsed is None:
                 continue
 
@@ -188,21 +205,22 @@ class DocxParser:
         self,
         element: etree._Element,
         index: int,
-        resolver: StyleResolver,
+        context: _DocxContext,
     ) -> DocumentBlock | None:
         tag = etree.QName(element).localname
         if tag == "p":
-            return self._parse_paragraph(element, index, resolver)
+            return self._parse_paragraph(element, index, context)
         if tag == "tbl":
-            return self._parse_table(element, index, resolver)
+            return self._parse_table(element, index, context)
         return None
 
     def _parse_paragraph(
         self,
         paragraph: etree._Element,
         index: int,
-        resolver: StyleResolver,
+        context: _DocxContext,
     ) -> ParagraphBlock | None:
+        list_info = context.numbering.list_info(paragraph)
         text = self._paragraph_text(paragraph)
         image_ids = tuple(paragraph.xpath(".//a:blip/@r:embed", namespaces=NS))
         chart_ids = tuple(paragraph.xpath(".//c:chart/@r:id", namespaces=NS))
@@ -215,14 +233,15 @@ class DocxParser:
             text=text,
             image_relationship_ids=image_ids,
             chart_relationship_ids=chart_ids,
-            html=paragraph_inline_html(paragraph, resolver) if text else "",
+            html=paragraph_inline_html(paragraph, context.styles) if text else "",
+            list_info=list_info if text else None,
         )
 
     def _parse_table(
         self,
         table: etree._Element,
         index: int,
-        resolver: StyleResolver,
+        context: _DocxContext,
     ) -> TableBlock | None:
         rows: list[tuple[str, ...]] = []
         image_ids: list[str] = []
@@ -249,14 +268,14 @@ class DocxParser:
             image_relationship_ids=tuple(image_ids),
             image_cell_positions=tuple(image_positions),
             chart_relationship_ids=tuple(chart_ids),
-            cells=self._parse_table_cells(table, resolver),
+            cells=self._parse_table_cells(table, context),
             has_nested_table=bool(table.xpath("./w:tr/w:tc//w:tbl", namespaces=NS)),
         )
 
     def _parse_table_cells(
         self,
         table: etree._Element,
-        resolver: StyleResolver,
+        context: _DocxContext,
     ) -> tuple[tuple[TableCell, ...], ...]:
         rows: list[list[dict]] = []
         merge_origins: dict[int, dict] = {}
@@ -276,7 +295,9 @@ class DocxParser:
                     continue
 
                 paragraphs = cell.xpath("./w:p", namespaces=NS)
-                fragments = [paragraph_inline_html(paragraph, resolver) for paragraph in paragraphs]
+                fragments = [
+                    self._cell_paragraph_html(paragraph, context) for paragraph in paragraphs
+                ]
                 texts = [self._paragraph_text(paragraph) for paragraph in paragraphs]
                 alignments = [
                     paragraph_alignment(paragraph)
@@ -299,12 +320,26 @@ class DocxParser:
             rows.append(cells)
         return tuple(tuple(TableCell(**data) for data in cells) for cells in rows)
 
+    def _cell_paragraph_html(self, paragraph: etree._Element, context: _DocxContext) -> str:
+        list_info = context.numbering.list_info(paragraph)
+        html = paragraph_inline_html(paragraph, context.styles)
+        if list_info and html:
+            return f"{escape(list_info.marker, quote=False)} {html}"
+        return html
+
     def _paragraph_text(self, paragraph: etree._Element) -> str:
         parts: list[str] = []
         for element in paragraph.xpath(".//w:t | .//w:tab | .//w:br | .//w:cr", namespaces=NS):
             tag = etree.QName(element).localname
             parts.append(element.text or "" if tag == "t" else " ")
         return clean_word_text("".join(parts))
+
+
+def _read_part(archive: ZipFile, name: str) -> etree._Element | None:
+    try:
+        return etree.fromstring(archive.read(name))
+    except KeyError:
+        return None
 
 
 def _int_attribute(node: etree._Element | None, default: int) -> int:

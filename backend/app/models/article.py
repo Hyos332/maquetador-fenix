@@ -59,6 +59,14 @@ class Figure(BaseModel):
     group_row: int | None = None
     group_col: int | None = None
 
+    @property
+    def caption_precedes_image(self) -> bool:
+        return (
+            self.caption_block_index is not None
+            and self.block_index is not None
+            and self.caption_block_index < self.block_index
+        )
+
 
 class ArticleTable(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)

@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from html import escape
 
 from app.models.article import ArticleTable, Figure, Section
-from app.services.docx_parser import ParagraphBlock, ParsedDocument, TableBlock, TableCell
+from app.services.captions import caption_html
+from app.services.docx_numbering import ListInfo
+from app.services.docx_parser import (
+    ParagraphBlock,
+    ParsedDocument,
+    TableBlock,
+    TableCell,
+    block_has_media,
+)
 from app.services.table_classifier import collect_split_data_table_blocks, merge_table_blocks
 from app.utils.strings import clean_word_text, normalize_for_match
 
@@ -26,6 +35,16 @@ MAIN_SECTION_TITLES = {
 }
 
 
+BULLET_STYLES = ("disc", "circle", "square")
+_OpenList = tuple[int, tuple[str, str, str]]
+
+
+@dataclass(frozen=True)
+class _ListItem:
+    info: ListInfo
+    html: str
+
+
 class SectionExtractor:
     def extract(
         self,
@@ -35,7 +54,7 @@ class SectionExtractor:
     ) -> list[Section]:
         sections: list[Section] = []
         current_title: str | None = None
-        current_html: list[str] = []
+        current_html: list[str | _ListItem] = []
         figures_by_block = _figures_by_block_index(figures or [])
         tables_by_block = _tables_by_block_index(tables or [])
         caption_block_indexes = {
@@ -43,10 +62,11 @@ class SectionExtractor:
             for figure in figures or []
             if figure.caption_block_index is not None
         }
-        grouped_caption_block_indexes = {
+        captions_in_text_flow = {
             figure.caption_block_index
             for figure in figures or []
-            if figure.group_id and figure.caption_block_index is not None
+            if figure.caption_block_index is not None
+            and (figure.group_id or figure.caption_precedes_image)
         }
         figure_subtitle_block_indexes = _figure_subtitle_block_indexes(parsed, figures or [])
         consumed_split_table_indexes: set[int] = set()
@@ -65,7 +85,7 @@ class SectionExtractor:
                 )
                 if isinstance(block, TableBlock):
                     current_html.extend(after_table_text)
-                if isinstance(block, ParagraphBlock) or _block_has_media(block):
+                if isinstance(block, ParagraphBlock) or block_has_media(block):
                     continue
 
             if isinstance(block, ParagraphBlock):
@@ -74,12 +94,12 @@ class SectionExtractor:
                 if normalized in {"referencias", "references"}:
                     break
 
-                if block_index in caption_block_indexes and block_index not in grouped_caption_block_indexes:
+                if block_index in caption_block_indexes and block_index not in captions_in_text_flow:
                     continue
 
                 if normalized in MAIN_SECTION_TITLES:
                     if current_title:
-                        sections.append(Section(title=current_title, html_content="\n".join(current_html)))
+                        sections.append(Section(title=current_title, html_content=_join_section_html(current_html)))
                     current_title = MAIN_SECTION_TITLES[normalized]
                     current_html = []
                     continue
@@ -88,16 +108,18 @@ class SectionExtractor:
                 if inline_heading:
                     title, content = inline_heading
                     if current_title:
-                        sections.append(Section(title=current_title, html_content="\n".join(current_html)))
+                        sections.append(Section(title=current_title, html_content=_join_section_html(current_html)))
                     current_title = title
                     current_html = [f"<p>{escape(content)}</p>"] if content else []
                     continue
 
                 if current_title and text:
-                    if block_index in grouped_caption_block_indexes:
-                        current_html.append(f'<p class="figure-caption"><i>{escape(text)}</i></p>')
+                    if block_index in captions_in_text_flow:
+                        current_html.append(caption_html(text))
                     elif block_index in figure_subtitle_block_indexes:
                         current_html.append(f'<p class="figure-subtitle"><i>{escape(text)}</i></p>')
+                    elif block.list_info:
+                        current_html.append(_ListItem(block.list_info, block.html or escape(text)))
                     else:
                         current_html.append(f"<p>{block.html or escape(text)}</p>")
             elif isinstance(block, TableBlock) and current_title and block.rows:
@@ -119,7 +141,7 @@ class SectionExtractor:
                 current_html.append(_table_to_html(block))
 
         if current_title:
-            sections.append(Section(title=current_title, html_content="\n".join(current_html)))
+            sections.append(Section(title=current_title, html_content=_join_section_html(current_html)))
 
         return sections
 
@@ -133,6 +155,51 @@ class SectionExtractor:
             return None
 
         return MAIN_SECTION_TITLES[normalized], content.strip()
+
+
+def _join_section_html(parts: list[str | _ListItem]) -> str:
+    output: list[str] = []
+    open_lists: list[_OpenList] = []
+    for part in parts:
+        if not isinstance(part, _ListItem):
+            _close_lists(output, open_lists, level=-1)
+            output.append(part)
+            continue
+
+        info = part.info
+        tag = "ol" if info.ordered else "ul"
+        identity = (info.key, tag, info.html_type)
+        _close_lists(output, open_lists, level=info.level)
+        if open_lists and open_lists[-1][0] == info.level and open_lists[-1][1] != identity:
+            _close_lists(output, open_lists, level=info.level - 1)
+
+        if open_lists and open_lists[-1][0] == info.level:
+            output[-1] += "</li>"
+        else:
+            output.append(_open_list_tag(tag, info))
+            open_lists.append((info.level, identity))
+        output.append(f"<li>{part.html}")
+
+    _close_lists(output, open_lists, level=-1)
+    return "\n".join(output)
+
+
+def _close_lists(output: list[str], open_lists: list[_OpenList], level: int) -> None:
+    while open_lists and open_lists[-1][0] > level:
+        _, (_, tag, _) = open_lists.pop()
+        output[-1] += "</li>"
+        output.append(f"</{tag}>")
+
+
+def _open_list_tag(tag: str, info: ListInfo) -> str:
+    attributes = ""
+    if not info.ordered:
+        attributes += f' style="list-style-type: {BULLET_STYLES[info.level % len(BULLET_STYLES)]};"'
+    if info.html_type and info.html_type != "1":
+        attributes += f' type="{info.html_type}"'
+    if info.ordered and info.number != 1:
+        attributes += f' start="{info.number}"'
+    return f"<{tag}{attributes}>"
 
 
 def _table_to_html(block: TableBlock) -> str:
@@ -234,10 +301,6 @@ def _tables_by_block_index(tables: list[ArticleTable]) -> dict[int, ArticleTable
             continue
         tables_by_block[table.block_index] = table
     return tables_by_block
-
-
-def _block_has_media(block) -> bool:
-    return bool(block.image_relationship_ids or block.chart_relationship_ids)
 
 
 def _figure_subtitle_block_indexes(parsed: ParsedDocument, figures: list[Figure]) -> set[int]:

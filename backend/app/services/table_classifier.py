@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from app.services.docx_parser import DocumentBlock, ParagraphBlock, TableBlock
+from app.services.docx_parser import DocumentBlock, ParagraphBlock, TableBlock, block_has_media
 from app.utils.strings import clean_word_text, normalize_for_match
 
 
@@ -12,7 +12,7 @@ def collect_split_data_table_blocks(
     blocked_indexes: set[int] | None = None,
 ) -> tuple[TableBlock, ...]:
     first = blocks[start_index]
-    if not isinstance(first, TableBlock) or _has_media(first):
+    if not isinstance(first, TableBlock) or block_has_media(first):
         return ()
     if not _has_table_caption_context(blocks, start_index):
         return ()
@@ -25,7 +25,7 @@ def collect_split_data_table_blocks(
             break
 
         block = blocks[index]
-        if not isinstance(block, TableBlock) or _has_media(block):
+        if not isinstance(block, TableBlock) or block_has_media(block):
             break
         if _column_count(block) != column_count:
             break
@@ -54,10 +54,6 @@ def merge_table_blocks(tables: Sequence[TableBlock]) -> TableBlock:
         rows=tuple(row for table in tables for row in table.rows),
         cells=tuple(row for table in tables for row in table.cells) if has_cells else (),
     )
-
-
-def _has_media(block: TableBlock) -> bool:
-    return bool(block.image_relationship_ids or block.chart_relationship_ids)
 
 
 def _column_count(block: TableBlock) -> int:

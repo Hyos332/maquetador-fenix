@@ -10,7 +10,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from app.models.article import ArticleTable
-from app.services.docx_parser import ParagraphBlock, ParsedDocument, TableBlock
+from app.services.docx_parser import ParagraphBlock, ParsedDocument, TableBlock, block_has_media
 from app.services.section_extractor import MAIN_SECTION_TITLES
 from app.services.table_classifier import collect_split_data_table_blocks
 from app.utils.files import ensure_directory, ensure_within_directory
@@ -202,7 +202,7 @@ class TableImageExtractor:
 
 
 def _should_capture_table(block: TableBlock, force_capture: bool = False) -> bool:
-    if block.image_relationship_ids or block.chart_relationship_ids:
+    if block_has_media(block):
         return False
 
     nonempty_cells = [cell for row in block.rows for cell in row if clean_word_text(cell)]

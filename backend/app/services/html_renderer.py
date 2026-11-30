@@ -7,6 +7,7 @@ from pathlib import Path
 from app.models.article import Article, Figure, Reference
 from app.models.article import ArticleLanguage
 from app.models.journal import JournalConfig
+from app.services.captions import caption_html
 from app.utils.dates import format_short_spanish_date
 from app.utils.files import ensure_directory
 
@@ -33,7 +34,8 @@ class IntermediateHtmlRenderer:
         figure_groups = _figure_groups(article.figures)
         tables_by_number = {table.number: table for table in article.tables}
         rendered_groups: set[str] = set()
-        
+        figure_label = "Figure" if article.language == ArticleLanguage.ENGLISH else "Figura"
+
         sections_with_hr = []
         for section in article.sections:
             section_html = self._render_section(
@@ -44,6 +46,7 @@ class IntermediateHtmlRenderer:
                 tables_by_number,
                 rendered_groups,
                 journal,
+                figure_label,
             )
             sections_with_hr.append(section_html)
         
@@ -143,6 +146,7 @@ class IntermediateHtmlRenderer:
         tables_by_number,
         rendered_groups: set[str],
         journal: JournalConfig,
+        figure_label: str,
     ) -> str:
         html_content = self._replace_figure_placeholders(
             html_content,
@@ -150,19 +154,22 @@ class IntermediateHtmlRenderer:
             figure_groups,
             rendered_groups,
             journal,
+            figure_label,
         )
         html_content = self._replace_table_placeholders(html_content, tables_by_number)
         return f'<div>\n<p class="title">{escape(title)}</p>\n{html_content}\n</div>'
 
-    def _render_figure(self, figure, journal: JournalConfig) -> str:
-        caption = escape(figure.caption or f"Figura {figure.number}")
-        return (
+    def _render_figure(self, figure: Figure, journal: JournalConfig, figure_label: str) -> str:
+        caption = figure.caption or f"{figure_label} {figure.number}"
+        image_html = (
             '<div class="center-text">'
-            f'<img src="{escape(figure.output_filename)}" alt="{caption}" '
+            f'<img src="{escape(figure.output_filename)}" alt="{escape(caption)}" '
             f'style="{escape(journal.image_style.html_style)}">'
-            f"<p><i>{caption}</i></p>"
             "</div>"
         )
+        if figure.caption_precedes_image:
+            return image_html
+        return f"{caption_html(caption)}\n{image_html}"
 
     def _render_figure_group(self, figures: list[Figure]) -> str:
         sorted_figures = sorted(
@@ -225,6 +232,7 @@ class IntermediateHtmlRenderer:
         figure_groups: dict[str, list[Figure]],
         rendered_groups: set[str],
         journal: JournalConfig,
+        figure_label: str,
     ) -> str:
         def replace(match: re.Match[str]) -> str:
             figure = figures_by_number.get(int(match.group(1)))
@@ -235,7 +243,7 @@ class IntermediateHtmlRenderer:
                     return ""
                 rendered_groups.add(figure.group_id)
                 return self._render_figure_group(figure_groups.get(figure.group_id, [figure]))
-            return self._render_figure(figure, journal)
+            return self._render_figure(figure, journal, figure_label)
 
         return FIGURE_PLACEHOLDER_PATTERN.sub(replace, html_content)
 

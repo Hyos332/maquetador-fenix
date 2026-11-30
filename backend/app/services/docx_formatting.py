@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from html import escape
-from zipfile import ZipFile
 
 from lxml import etree
 
@@ -64,13 +63,6 @@ class StyleResolver:
             )
             if style.get(_w("type")) == "paragraph" and style.get(_w("default")) in {"1", "true"}:
                 self._default_paragraph_style = style_id
-
-    @classmethod
-    def from_archive(cls, archive: ZipFile) -> StyleResolver:
-        try:
-            return cls(etree.fromstring(archive.read("word/styles.xml")))
-        except KeyError:
-            return cls()
 
     def run_format(self, paragraph_style: str | None, run: etree._Element | None) -> RunFormat:
         direct = _RunProperties()

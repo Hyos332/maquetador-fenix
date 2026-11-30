@@ -246,7 +246,7 @@ def test_section_extractor_preserves_group_caption_before_figure_grid() -> None:
 
     section = SectionExtractor().extract(parsed, figures=figures)[0]
 
-    assert '<p class="figure-caption"><i>Figura 2</i></p>' in section.html_content
+    assert '<p class="figure-caption"><strong>Figura 2</strong></p>' in section.html_content
     assert '<p class="figure-subtitle"><i>Subtítulo de la figura compuesta</i></p>' in section.html_content
     assert section.html_content.index("Figura 2") < section.html_content.index("<!-- FIGURE:1 -->")
     assert section.html_content.index("Subtítulo") < section.html_content.index("<!-- FIGURE:1 -->")

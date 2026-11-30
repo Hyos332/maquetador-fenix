@@ -11,9 +11,18 @@ from zipfile import ZipFile
 from PIL import Image
 
 from app.models.article import Figure
-from app.services.docx_parser import DocumentBlock, ParagraphBlock, ParsedDocument, TableBlock
+from app.services.captions import is_caption
+from app.services.docx_parser import (
+    DocumentBlock,
+    ParagraphBlock,
+    ParsedDocument,
+    TableBlock,
+    block_has_media,
+)
 from app.utils.files import ensure_directory, ensure_within_directory
 from app.utils.strings import clean_word_text, normalize_for_match
+
+CAPTION_SEARCH_DISTANCE = 3
 
 
 @dataclass(frozen=True)
@@ -34,6 +43,7 @@ class ImageExtractor:
             ensure_directory(output_dir)
 
         seen_relationship_ids: set[str] = set()
+        claimed_captions: dict[int, int] = {}
         chart_exports = self._export_chart_images(parsed) if parsed.chart_relationships else []
         chart_export_index = 0
         for block_index, block in enumerate(parsed.blocks):
@@ -43,8 +53,17 @@ class ImageExtractor:
             ) or self._is_journal_header_image_block(block_index, block):
                 continue
 
-            caption_match = self._find_caption(parsed, block_index) or self._caption_from_image_block(block)
+            own_caption = None
+            if isinstance(block, ParagraphBlock):
+                own_caption = self._caption_from_image_block(block)
+            caption_match = (
+                own_caption
+                or self._find_caption(parsed, block_index, claimed_captions)
+                or self._caption_from_image_block(block)
+            )
             caption, caption_block_index = caption_match if caption_match else (None, None)
+            if caption_block_index is not None:
+                claimed_captions.setdefault(caption_block_index, block_index)
             embedded_text = _block_text(block)
             image_relationship_ids = list(block.image_relationship_ids)
             table_captions = self._table_image_captions(block, caption, len(image_relationship_ids))
@@ -123,43 +142,33 @@ class ImageExtractor:
 
         return ImageExtractionResult(figures=figures, warnings=warnings)
 
-    def _find_caption(self, parsed: ParsedDocument, block_index: int) -> tuple[str, int] | None:
-        candidate_indexes = [block_index + offset for offset in (-1, 1, -2, 2, -3, 3)]
-        for candidate_index in candidate_indexes:
-            if candidate_index < 0 or candidate_index >= len(parsed.blocks):
-                continue
+    def _find_caption(
+        self,
+        parsed: ParsedDocument,
+        block_index: int,
+        claimed_captions: dict[int, int],
+    ) -> tuple[str, int] | None:
+        for direction in (-1, 1):
+            for distance in range(1, CAPTION_SEARCH_DISTANCE + 1):
+                candidate_index = block_index + direction * distance
+                if candidate_index < 0 or candidate_index >= len(parsed.blocks):
+                    break
 
-            candidate = parsed.blocks[candidate_index]
-            if not isinstance(candidate, ParagraphBlock) or not candidate.text:
-                continue
-
-            normalized = normalize_for_match(candidate.text)
-            if (
-                normalized.startswith("figura ")
-                or normalized.startswith("figure ")
-                or normalized.startswith("tabla ")
-                or normalized.startswith("table ")
-                or normalized.startswith("fig. ")
-            ):
-                return candidate.text, candidate_index
+                candidate = parsed.blocks[candidate_index]
+                if not isinstance(candidate, ParagraphBlock) or block_has_media(candidate):
+                    break
+                if claimed_captions.get(candidate_index, block_index) != block_index:
+                    continue
+                if candidate.text and is_caption(candidate.text):
+                    return candidate.text, candidate_index
 
         return None
 
     def _caption_from_image_block(self, block: DocumentBlock) -> tuple[str, int | None] | None:
         text = _block_text(block)
-        if not text or not self._looks_like_caption(text):
+        if not text or not is_caption(text):
             return None
         return text, None
-
-    def _looks_like_caption(self, text: str) -> bool:
-        normalized = normalize_for_match(text)
-        return (
-            normalized.startswith("figura ")
-            or normalized.startswith("figure ")
-            or normalized.startswith("tabla ")
-            or normalized.startswith("table ")
-            or normalized.startswith("fig. ")
-        )
 
     def _table_image_captions(
         self,
@@ -220,7 +229,7 @@ class ImageExtractor:
     ) -> None:
         if handled:
             return
-        if not embedded_text or self._looks_like_caption(embedded_text):
+        if not embedded_text or is_caption(embedded_text):
             return
         if caption and normalize_for_match(embedded_text) == normalize_for_match(caption):
             return
