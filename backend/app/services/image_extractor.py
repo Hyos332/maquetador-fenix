@@ -8,12 +8,13 @@ from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from app.models.article import Figure
-from app.services.captions import is_caption
+from app.services.captions import is_caption, is_note, split_caption
 from app.services.docx_parser import (
     DocumentBlock,
+    ImageCrop,
     ParagraphBlock,
     ParsedDocument,
     TableBlock,
@@ -23,6 +24,9 @@ from app.utils.files import ensure_directory, ensure_within_directory
 from app.utils.strings import clean_word_text, normalize_for_match
 
 CAPTION_SEARCH_DISTANCE = 3
+CAPTION_TITLE_MAX_WORDS = 40
+VECTOR_RENDER_SCALE = 3
+VECTOR_TRIM_PADDING = 12
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,13 @@ class ImageExtractor:
             caption, caption_block_index = caption_match if caption_match else (None, None)
             if caption_block_index is not None:
                 claimed_captions.setdefault(caption_block_index, block_index)
+            caption_title_block_index = None
+            if caption and (caption_block_index is None or caption_block_index > block_index):
+                caption, caption_title_block_index = _with_following_title(
+                    parsed,
+                    caption,
+                    block_index if caption_block_index is None else caption_block_index,
+                )
             embedded_text = _block_text(block)
             image_relationship_ids = list(block.image_relationship_ids)
             table_captions = self._table_image_captions(block, caption, len(image_relationship_ids))
@@ -84,7 +95,12 @@ class ImageExtractor:
                 output_filename = f"Figure_{figure_number}.PNG"
                 if output_dir:
                     try:
-                        self._write_png(parsed, relationship.package_path, output_dir / output_filename)
+                        self._write_png(
+                            parsed,
+                            relationship.package_path,
+                            output_dir / output_filename,
+                            relationship.crop,
+                        )
                     except OSError as exc:
                         warnings.append(f"Could not convert {relationship.package_path}: {exc}")
 
@@ -96,6 +112,7 @@ class ImageExtractor:
                         caption=table_captions[image_index] if image_index < len(table_captions) else caption,
                         block_index=block_index,
                         caption_block_index=caption_block_index,
+                        caption_title_block_index=caption_title_block_index,
                         group_id=group_id,
                         group_row=table_positions[image_index][0] if image_index < len(table_positions) else None,
                         group_col=table_positions[image_index][1] if image_index < len(table_positions) else None,
@@ -136,6 +153,7 @@ class ImageExtractor:
                         caption=caption,
                         block_index=block_index,
                         caption_block_index=caption_block_index,
+                        caption_title_block_index=caption_title_block_index,
                     )
                 )
                 self._warn_if_complex_image_text(warnings, output_filename, embedded_text, caption)
@@ -160,6 +178,8 @@ class ImageExtractor:
                 if claimed_captions.get(candidate_index, block_index) != block_index:
                     continue
                 if candidate.text and is_caption(candidate.text):
+                    if _caption_introduces_other_block(parsed, candidate_index, block_index):
+                        break
                     return candidate.text, candidate_index
 
         return None
@@ -180,14 +200,7 @@ class ImageExtractor:
             return []
 
         positioned_cells = self._table_positioned_image_cells(block, image_count)
-        if positioned_cells:
-            return [_join_caption(base_caption, cell) for cell in positioned_cells]
-
-        cells = [clean_word_text(cell) for row in block.rows for cell in row if clean_word_text(cell)]
-        if len(cells) < image_count:
-            return []
-
-        return [_join_caption(base_caption, cell) for cell in cells[:image_count]]
+        return [_join_caption(base_caption, cell) for cell in positioned_cells]
 
     def _table_image_positions(
         self,
@@ -212,10 +225,7 @@ class ImageExtractor:
         for row_index, col_index in positions:
             if row_index >= len(block.rows) or col_index >= len(block.rows[row_index]):
                 return []
-            cell = clean_word_text(block.rows[row_index][col_index])
-            if not cell:
-                return []
-            cells.append(cell)
+            cells.append(clean_word_text(block.rows[row_index][col_index]))
 
         return cells
 
@@ -248,28 +258,33 @@ class ImageExtractor:
             text = " ".join(cell for row in block.rows for cell in row)
 
         normalized = normalize_for_match(text)
+        if "mlsjournals" in normalized:
+            return True
         return "issn" in normalized and ("mls" in normalized or "journal" in normalized)
 
-    def _write_png(self, parsed: ParsedDocument, package_path: str, output_path: Path) -> None:
+    def _write_png(
+        self,
+        parsed: ParsedDocument,
+        package_path: str,
+        output_path: Path,
+        crop: ImageCrop | None = None,
+    ) -> None:
         suffix = Path(package_path).suffix.lower()
         with ZipFile(parsed.path) as archive:
             data = archive.read(package_path)
-
-        if suffix == ".png":
-            output_path.write_bytes(data)
-            return
-
-        if suffix in {".jpg", ".jpeg"}:
-            image = Image.open(BytesIO(data))
-            image.save(output_path, format="PNG")
-            return
 
         if suffix in {".emf", ".wmf"}:
             self._convert_vector_with_libreoffice(data, suffix, output_path)
             return
 
-        image = Image.open(BytesIO(data))
-        image.save(output_path, format="PNG")
+        if suffix == ".png" and crop is None:
+            output_path.write_bytes(data)
+            return
+
+        with Image.open(BytesIO(data)) as image:
+            if image.mode == "CMYK":
+                image = image.convert("RGB")
+            _apply_crop(image, crop).save(output_path, format="PNG")
 
     def _convert_vector_with_libreoffice(self, data: bytes, suffix: str, output_path: Path) -> None:
         libreoffice = shutil.which("libreoffice")
@@ -280,30 +295,19 @@ class ImageExtractor:
             temp_path = Path(temp_dir)
             input_path = temp_path / f"source{suffix}"
             input_path.write_bytes(data)
-            
             ensure_within_directory(temp_path, input_path)
 
-            subprocess.run(
-                [
-                    libreoffice,
-                    "--headless",
-                    "--convert-to",
-                    "png",
-                    "--outdir",
-                    str(temp_path),
-                    str(input_path),
-                ],
-                check=True,
-                capture_output=True,
-                timeout=30,
+            page_path = _libreoffice_png(libreoffice, input_path, temp_path / "page")
+            with Image.open(page_path) as page:
+                width, height = page.size
+            render_path = _libreoffice_png(
+                libreoffice,
+                input_path,
+                temp_path / "render",
+                (width * VECTOR_RENDER_SCALE, height * VECTOR_RENDER_SCALE),
             )
-
-            converted_path = temp_path / "source.png"
-            ensure_within_directory(temp_path, converted_path)
-            if not converted_path.exists():
-                raise OSError("libreoffice did not create a PNG file.")
-
-            output_path.write_bytes(converted_path.read_bytes())
+            with Image.open(render_path) as rendered:
+                _trim_page_background(rendered).save(output_path, format="PNG")
 
     def _export_chart_images(self, parsed: ParsedDocument) -> list[Image.Image]:
         libreoffice = shutil.which("libreoffice")
@@ -341,15 +345,140 @@ class ImageExtractor:
             return images
 
 
+def _libreoffice_png(
+    libreoffice: str,
+    input_path: Path,
+    output_dir: Path,
+    size: tuple[int, int] | None = None,
+) -> Path:
+    export_filter = "png"
+    if size:
+        export_filter = (
+            'png:draw_png_Export:{"PixelWidth":{"type":"long","value":"%d"},'
+            '"PixelHeight":{"type":"long","value":"%d"}}' % size
+        )
+    subprocess.run(
+        [
+            libreoffice,
+            "--headless",
+            "--convert-to",
+            export_filter,
+            "--outdir",
+            str(output_dir),
+            str(input_path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    converted_path = output_dir / f"{input_path.stem}.png"
+    ensure_within_directory(output_dir, converted_path)
+    if not converted_path.exists():
+        raise OSError("libreoffice did not create a PNG file.")
+    return converted_path
+
+
+def _apply_crop(image: Image.Image, crop: ImageCrop | None) -> Image.Image:
+    if crop is None:
+        return image
+    width, height = image.size
+    box = (
+        round(width * crop.left),
+        round(height * crop.top),
+        round(width * (1 - crop.right)),
+        round(height * (1 - crop.bottom)),
+    )
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return image
+    return image.crop(box)
+
+
+def _trim_page_background(image: Image.Image) -> Image.Image:
+    page = Image.new("RGB", image.size, "white")
+    page.paste(image, mask=image.getchannel("A") if "A" in image.getbands() else None)
+    content_box = ImageChops.difference(page, Image.new("RGB", page.size, "white")).getbbox()
+    if not content_box:
+        return page
+    padding = VECTOR_TRIM_PADDING
+    left, top, right, bottom = content_box
+    return page.crop(
+        (
+            max(left - padding, 0),
+            max(top - padding, 0),
+            min(right + padding, page.width),
+            min(bottom + padding, page.height),
+        )
+    )
+
+
 def _block_text(block: DocumentBlock) -> str:
     if isinstance(block, ParagraphBlock):
         return clean_word_text(block.text)
     return clean_word_text(" ".join(cell for row in block.rows for cell in row if cell))
 
 
+def _caption_introduces_other_block(
+    parsed: ParsedDocument,
+    caption_index: int,
+    image_index: int,
+) -> bool:
+    caption_parts = split_caption(parsed.blocks[caption_index].text)
+    expects_title = bool(caption_parts) and not caption_parts[1]
+    has_title = False
+    for next_index in range(caption_index + 1, len(parsed.blocks)):
+        if next_index == image_index:
+            return False
+        block = parsed.blocks[next_index]
+        if isinstance(block, TableBlock):
+            return has_title or not block_has_media(block)
+        if block_has_media(block):
+            return has_title
+        if not block.text:
+            continue
+        if has_title or not expects_title or not _looks_like_caption_title(block.text):
+            return False
+        has_title = True
+    return False
+
+
+def _with_following_title(
+    parsed: ParsedDocument,
+    caption: str,
+    anchor_index: int,
+) -> tuple[str, int | None]:
+    parts = split_caption(caption)
+    title_index = anchor_index + 1
+    if not parts or parts[1] or title_index >= len(parsed.blocks):
+        return caption, None
+    block = parsed.blocks[title_index]
+    if (
+        not isinstance(block, ParagraphBlock)
+        or block_has_media(block)
+        or not _is_italic_paragraph(block)
+        or not _looks_like_caption_title(block.text)
+    ):
+        return caption, None
+    return f"{parts[0]}. {block.text}", title_index
+
+
+def _is_italic_paragraph(block: ParagraphBlock) -> bool:
+    html = block.html
+    return html.startswith("<i>") and html.endswith("</i>") and html.count("<i>") == 1
+
+
+def _looks_like_caption_title(text: str) -> bool:
+    return (
+        not is_caption(text)
+        and not is_note(text)
+        and len(text.split()) <= CAPTION_TITLE_MAX_WORDS
+    )
+
+
 def _join_caption(base_caption: str | None, detail: str) -> str:
     if not base_caption:
         return detail
+    if not detail:
+        return base_caption
     if normalize_for_match(detail).startswith(normalize_for_match(base_caption)):
         return detail
     return f"{base_caption}. {detail}"

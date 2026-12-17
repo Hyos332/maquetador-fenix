@@ -1,13 +1,26 @@
+from dataclasses import replace
 from datetime import date
+from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
 from lxml import html
+from PIL import Image
 
 from app.models.article import Article, ArticleLanguage, Author, Figure, Reference, Section
-from app.services.docx_parser import DocxParser, ParagraphBlock, ParsedDocument, TableBlock, TableCell
+from app.services.docx_parser import (
+    DocxParser,
+    ImageCrop,
+    ImageRelationship,
+    ParagraphBlock,
+    ParsedDocument,
+    TableBlock,
+    TableCell,
+)
 from app.services.html_renderer import IntermediateHtmlRenderer
+from app.services.image_extractor import VECTOR_TRIM_PADDING, ImageExtractor, _trim_page_background
 from app.services.journal_config import JournalConfigService
+from app.services.metadata_extractor import MetadataExtractor
 from app.services.reference_processor import ReferenceProcessor
 from app.services.section_extractor import SectionExtractor
 from app.services.table_image_extractor import TableImageExtractor
@@ -63,7 +76,13 @@ def _cell(content: str, properties: str = "") -> str:
     return f"<w:tc>{cell_properties}{content}</w:tc>"
 
 
-def _write_docx(path: Path, body: str, numbering_xml: str | None = None) -> Path:
+def _write_docx(
+    path: Path,
+    body: str,
+    numbering_xml: str | None = None,
+    rels_xml: str = RELS_XML,
+    media: dict[str, bytes] | None = None,
+) -> Path:
     document = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         f'<w:document xmlns:w="{W_NS}"><w:body>{body}</w:body></w:document>'
@@ -71,9 +90,11 @@ def _write_docx(path: Path, body: str, numbering_xml: str | None = None) -> Path
     with ZipFile(path, "w") as archive:
         archive.writestr("word/document.xml", document)
         archive.writestr("word/styles.xml", STYLES_XML)
-        archive.writestr("word/_rels/document.xml.rels", RELS_XML)
+        archive.writestr("word/_rels/document.xml.rels", rels_xml)
         if numbering_xml:
             archive.writestr("word/numbering.xml", numbering_xml)
+        for name, data in (media or {}).items():
+            archive.writestr(name, data)
     return path
 
 
@@ -590,3 +611,245 @@ def test_caption_detection_ignores_body_sentences() -> None:
     assert is_caption("Figure 1 shows the percentage of risk") is False
     assert is_caption("Figura 2 muestra que la mayoría") is False
     assert is_caption("Tabla 2: Respuestas", figures_only=True) is False
+
+
+def _parsed(*blocks, relationships: dict | None = None) -> ParsedDocument:
+    return ParsedDocument(
+        path=Path("article.docx"),
+        blocks=tuple(blocks),
+        image_relationships=relationships or {},
+        chart_relationships={},
+    )
+
+
+def _image_relationships(*relationship_ids: str) -> dict[str, ImageRelationship]:
+    return {
+        relationship_id: ImageRelationship(relationship_id, f"media/{relationship_id}.png", f"word/media/{relationship_id}.png")
+        for relationship_id in relationship_ids
+    }
+
+
+def _front_matter(*texts: str) -> ParsedDocument:
+    return _parsed(*(ParagraphBlock(index=index, text=text) for index, text in enumerate(texts)))
+
+
+def test_spanish_front_matter_reads_every_author() -> None:
+    parsed = _front_matter(
+        "(2026) MLS-Pedagogy, Culture and Innovation, 3(1), .38-53",
+        "Impacto del sedentarismo en estudiantes de quinto grado",
+        "Impact of sedentary behavior on fifth-grade students",
+        "Henry Leonardo González Sánchez1",
+        "Universidad Técnica Particular de Loja, Ecuador (hlgonzalez@utpl.edu.ec) (https://orcid.org/0009-0001)",
+        "Amady Lourdes Armijos Tandazo",
+        "Universidad Técnica Particular de Loja, Ecuador",
+        "(alarmijos@utpl.edu.ec) (https://orcid.org/0009-0002) Geovanny Patricio Cárdenas Caicedo",
+        "Universidad Técnica Particular de Loja, Ecuador (gpcardenas6@utpl.edu.ec) (https://orcid.org/0009-0003)",
+        "Información del manuscrito:",
+        "Recibido/Received: 12/12/25",
+        "Introducción",
+    )
+
+    article = MetadataExtractor().extract(parsed)
+
+    assert [author.full_name for author in article.authors] == [
+        "Henry Leonardo González Sánchez",
+        "Amady Lourdes Armijos Tandazo",
+        "Geovanny Patricio Cárdenas Caicedo",
+    ]
+    assert [author.email for author in article.authors] == [
+        "hlgonzalez@utpl.edu.ec",
+        "alarmijos@utpl.edu.ec",
+        "gpcardenas6@utpl.edu.ec",
+    ]
+    assert article.title_es == "Impacto del sedentarismo en estudiantes de quinto grado"
+    assert article.title_en == "Impact of sedentary behavior on fifth-grade students"
+    assert (article.volume, article.issue, article.pages) == ("3", "1", "38-53")
+
+
+def test_short_titles_are_not_mistaken_for_authors() -> None:
+    parsed = _front_matter(
+        "(2025) MLS-Educational Research, 9(1), 175-192. doi.org/10.29314/mlser.v9i1.2429.",
+        "Inclusión en escuelas rurales",
+        "Inclusion in rural schools of the Andean region",
+        "Ana Pérez Gómez",
+        "Universidad de Cuenca, Ecuador (ana@ucuenca.edu.ec)",
+        "Información del manuscrito:",
+    )
+
+    article = MetadataExtractor().extract(parsed)
+
+    assert [author.full_name for author in article.authors] == ["Ana Pérez Gómez"]
+    assert article.title_es == "Inclusión en escuelas rurales"
+
+
+def test_uncaptioned_image_gets_no_invented_label() -> None:
+    blocks = (
+        ParagraphBlock(index=1, text="Resultados"),
+        ParagraphBlock(index=2, text="Texto previo."),
+        ParagraphBlock(index=3, text="", image_relationship_ids=("rId1",)),
+        ParagraphBlock(index=4, text="Texto posterior."),
+    )
+
+    flow = _rendered_section(blocks, [_figure(1, 2, None, None)])
+
+    assert "Figure_1.PNG" in flow
+    assert "Figura" not in flow
+    assert "Tabla" not in flow
+    assert "figure-caption" not in flow
+
+
+def test_loose_image_does_not_take_the_caption_of_the_next_table() -> None:
+    table = TableBlock(index=4, rows=(("Grupo", "Media"), ("A", "10")))
+    parsed = _parsed(
+        ParagraphBlock(index=1, text="Resultados"),
+        ParagraphBlock(index=2, text="", image_relationship_ids=("rId1",)),
+        ParagraphBlock(index=3, text="Tabla 2: Medias por grupo"),
+        table,
+        relationships=_image_relationships("rId1"),
+    )
+
+    (figure,) = ImageExtractor().extract_figures(parsed).figures
+
+    assert figure.caption is None
+    assert figure.caption_block_index is None
+
+
+def test_label_and_title_above_an_image_belong_to_that_image() -> None:
+    parsed = _parsed(
+        ParagraphBlock(index=1, text="Resultados"),
+        ParagraphBlock(index=2, text="", image_relationship_ids=("rId1",)),
+        ParagraphBlock(index=3, text="Figura 2"),
+        ParagraphBlock(index=4, text="Evolución del peso", html="<i>Evolución del peso</i>"),
+        ParagraphBlock(index=5, text="", image_relationship_ids=("rId2",)),
+        relationships=_image_relationships("rId1", "rId2"),
+    )
+
+    loose, captioned = ImageExtractor().extract_figures(parsed).figures
+
+    assert loose.caption is None
+    assert (captioned.caption, captioned.caption_block_index) == ("Figura 2", 2)
+
+
+def test_label_only_caption_takes_the_italic_title_that_follows() -> None:
+    blocks = (
+        ParagraphBlock(index=1, text="Resultados"),
+        ParagraphBlock(index=2, text="Figura 3", image_relationship_ids=("rId1", "rId2")),
+        ParagraphBlock(index=3, text="Secuencia lógica", html="<i>Secuencia lógica</i>"),
+        ParagraphBlock(index=4, text="Texto posterior."),
+    )
+    parsed = _parsed(*blocks, relationships=_image_relationships("rId1", "rId2"))
+
+    figures = ImageExtractor().extract_figures(parsed).figures
+    flow = _rendered_section(blocks, figures)
+
+    assert [figure.caption for figure in figures] == ["Figura 3. Secuencia lógica"] * 2
+    assert flow.count("<strong>Figura 3</strong>") == 1
+    assert flow.count(">Secuencia lógica<") == 1
+    assert (
+        flow.index("<strong>Figura 3</strong>")
+        < flow.index("<i>Secuencia lógica</i>")
+        < flow.index("Figure_1.PNG")
+        < flow.index("Figure_2.PNG")
+        < flow.index("Texto posterior.")
+    )
+
+
+def test_journal_header_logos_are_not_numbered_as_figures() -> None:
+    header = TableBlock(
+        index=0,
+        rows=(("", "MLS – PEDAGOGY (MLSPCI) | https://www.mlsjournals.com/pedagogy", ""),),
+        image_relationship_ids=("rIdLogo1", "rIdLogo2"),
+        image_cell_positions=((0, 0), (0, 2)),
+    )
+    parsed = _parsed(
+        header,
+        ParagraphBlock(index=1, text="Resultados"),
+        ParagraphBlock(index=2, text="Figure 1. Model"),
+        ParagraphBlock(index=3, text="", image_relationship_ids=("rId1",)),
+        relationships=_image_relationships("rIdLogo1", "rIdLogo2", "rId1"),
+    )
+
+    figures = ImageExtractor().extract_figures(parsed).figures
+
+    assert [(figure.number, figure.output_filename, figure.caption) for figure in figures] == [
+        (1, "Figure_1.PNG", "Figure 1. Model")
+    ]
+
+
+def test_image_cells_without_text_do_not_borrow_other_cells_text() -> None:
+    grid = TableBlock(
+        index=2,
+        rows=(("", "Grupo A"), ("Nota del autor", "")),
+        image_relationship_ids=("rId1", "rId2"),
+        image_cell_positions=((0, 0), (1, 1)),
+    )
+    parsed = _parsed(
+        ParagraphBlock(index=1, text="Figura 4"),
+        grid,
+        relationships=_image_relationships("rId1", "rId2"),
+    )
+
+    figures = ImageExtractor().extract_figures(parsed).figures
+
+    assert [figure.caption for figure in figures] == ["Figura 4", "Figura 4"]
+
+
+def test_body_text_next_to_an_inline_image_is_kept(tmp_path: Path) -> None:
+    drawing = (
+        '<w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">'
+        '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData>'
+        '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill>'
+        '<a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId1"/>'
+        "</pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+    )
+    docx = _write_docx(tmp_path / "inline.docx", _paragraph(_run("Como se ve en el esquema [12] "), drawing))
+    (block,) = DocxParser().parse(docx).blocks
+
+    flow = _rendered_section(
+        (ParagraphBlock(index=0, text="Resultados"), replace(block, index=1)),
+        [_figure(1, 1, None, None)],
+    )
+
+    assert block.image_relationship_ids == ("rId1",)
+    assert flow.index("Como se ve en el esquema [12]") < flow.index("Figure_1.PNG")
+
+
+def test_word_crop_is_applied_to_exported_images(tmp_path: Path) -> None:
+    image_bytes = BytesIO()
+    Image.new("RGB", (200, 100), "white").save(image_bytes, format="PNG")
+    drawing = (
+        '<w:r><w:drawing><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+        '<pic:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'r:embed="rId1"/><a:srcRect l="25000" b="50000"/></pic:blipFill></pic:pic></a:graphicData>'
+        "</a:graphic></w:drawing></w:r>"
+    )
+    docx = _write_docx(
+        tmp_path / "crop.docx",
+        _paragraph(_run("Resultados")) + _paragraph(drawing),
+        rels_xml=(
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            'Target="media/image1.png"/></Relationships>'
+        ),
+        media={"word/media/image1.png": image_bytes.getvalue()},
+    )
+
+    parsed = DocxParser().parse(docx)
+    ImageExtractor().extract_figures(parsed, tmp_path / "out")
+
+    assert parsed.image_relationships["rId1"].crop == ImageCrop(left=0.25, top=0, right=0, bottom=0.5)
+    with Image.open(tmp_path / "out" / "Figure_1.PNG") as exported:
+        assert exported.size == (150, 50)
+
+
+def test_vector_page_is_trimmed_to_its_content_without_cutting_it() -> None:
+    page = Image.new("RGBA", (800, 1100), "white")
+    page.paste((0, 0, 0, 255), (100, 400, 700, 520))
+
+    trimmed = _trim_page_background(page)
+
+    assert trimmed.size == (600 + 2 * VECTOR_TRIM_PADDING, 120 + 2 * VECTOR_TRIM_PADDING)
+    assert trimmed.getpixel((VECTOR_TRIM_PADDING, VECTOR_TRIM_PADDING)) == (0, 0, 0)

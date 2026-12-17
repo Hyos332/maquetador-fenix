@@ -17,6 +17,20 @@ from app.utils.files import ensure_directory, ensure_within_directory
 from app.utils.strings import clean_word_text, normalize_for_match
 
 
+PAGE_BOX_SCRIPT = """(element) => {
+    const rect = element.getBoundingClientRect();
+    const root = document.documentElement;
+    return {
+        x: rect.left + window.scrollX,
+        y: rect.top + window.scrollY,
+        width: rect.width,
+        height: rect.height,
+        pageWidth: Math.max(root.scrollWidth, document.body.scrollWidth),
+        pageHeight: Math.max(root.scrollHeight, document.body.scrollHeight),
+    };
+}"""
+
+
 @dataclass(frozen=True)
 class TableImageExtractionResult:
     tables: list[ArticleTable]
@@ -144,20 +158,21 @@ class TableImageExtractor:
         return captured_numbers
 
     def _screenshot_with_padding(self, page, locator, output_path: Path) -> None:
-        box = locator.bounding_box()
-        if box is None:
+        box = locator.evaluate(PAGE_BOX_SCRIPT)
+        if not box or not box["width"] or not box["height"]:
             locator.screenshot(path=str(output_path))
             return
 
         padding_x = 90
         padding_bottom = 12
+        left = max(box["x"] - padding_x, 0)
         clip = {
-            "x": max(box["x"] - padding_x, 0),
+            "x": left,
             "y": box["y"],
-            "width": box["width"] + padding_x * 2,
-            "height": box["height"] + padding_bottom,
+            "width": min(box["width"] + padding_x * 2, box["pageWidth"] - left),
+            "height": min(box["height"] + padding_bottom, box["pageHeight"] - box["y"]),
         }
-        page.screenshot(path=str(output_path), clip=clip)
+        page.screenshot(path=str(output_path), clip=clip, full_page=True)
 
     def _convert_docx_to_html(self, docx_path: Path, output_dir: Path) -> Path:
         result = subprocess.run(

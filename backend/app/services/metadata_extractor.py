@@ -15,7 +15,31 @@ DATE_PATTERNS = {
     "reviewed_date": re.compile(r"(?:Revisado|Reviewed)\s*:?\s*(\d{2}/\d{2}/\d{2,4})", re.I),
     "accepted_date": re.compile(r"(?:Aceptado|Accepted)\s*:?\s*(\d{2}/\d{2}/\d{2,4})", re.I),
 }
-VOLUME_PATTERN = re.compile(r"\b(?P<volume>\d+)\((?P<issue>\d+)\)\s*[,.;]\s*(?P<pages>\d+\s*-\s*\d+)")
+VOLUME_PATTERN = re.compile(
+    r"\b(?P<volume>\d+)\((?P<issue>\d+)\)[\s,.;:]*(?:pp\.?)?[\s.]*(?P<pages>\d+\s*[-–—]\s*\d+)"
+)
+CITATION_PATTERN = re.compile(r"^\(\d{4}\)\s*MLS", re.IGNORECASE)
+MANUSCRIPT_MARKERS = (
+    "manuscript information",
+    "informacion del manuscrito",
+    "informacao do manuscrito",
+)
+INSTITUTION_TERMS = (
+    "universidad",
+    "university",
+    "universidade",
+    "universite",
+    "instituto",
+    "institute",
+    "institucion",
+    "college",
+    "escuela",
+    "school",
+    "facultad",
+    "faculty",
+    "hospital",
+)
+AUTHOR_FOOTNOTE_PATTERN = re.compile(r"[\s\d*†‡]+$")
 
 
 class MetadataExtractor:
@@ -102,26 +126,20 @@ class MetadataExtractor:
         parsed: ParsedDocument,
         paragraphs: list[ParagraphBlock],
     ) -> Article | None:
-        manuscript_index = next(
-            (
-                index
-                for index, paragraph in enumerate(paragraphs)
-                if normalize_for_match(paragraph.text).startswith("manuscript information")
-            ),
-            None,
-        )
-        if manuscript_index is None or manuscript_index < 3:
+        front_end = self._front_matter_end(paragraphs)
+        if front_end is None or front_end < 3:
             return None
 
-        citation_index = self._find_header_citation_index(paragraphs[:manuscript_index])
+        citation_index = self._find_header_citation_index(paragraphs[:front_end])
         title_start = citation_index + 1 if citation_index is not None else 0
-        if title_start + 1 >= manuscript_index:
+        front_texts = [paragraph.text for paragraph in paragraphs[title_start:front_end]]
+        author_start = _first_author_index(front_texts)
+        if author_start is None or author_start == 0:
             return None
 
-        first_title = paragraphs[title_start].text
-        second_title = paragraphs[title_start + 1].text
-        author_paragraphs = paragraphs[title_start + 2 : manuscript_index]
-        authors = self._extract_header_authors(author_paragraphs)
+        first_title = front_texts[0]
+        second_title = front_texts[1] if author_start > 1 else None
+        authors = self._extract_header_authors(front_texts[author_start:])
         if not authors:
             return None
 
@@ -150,20 +168,28 @@ class MetadataExtractor:
             **dates,
         )
 
-    def _extract_header_authors(self, author_paragraphs: list[ParagraphBlock]) -> list[Author]:
+    def _front_matter_end(self, paragraphs: list[ParagraphBlock]) -> int | None:
+        for index, paragraph in enumerate(paragraphs):
+            normalized = normalize_for_match(paragraph.text)
+            if normalized.startswith(MANUSCRIPT_MARKERS):
+                return index
+            if DATE_PATTERNS["received_date"].search(paragraph.text):
+                return index
+            if normalized.rstrip(":") in {"introduccion", "introduction", "introducao"}:
+                return None
+        return None
+
+    def _extract_header_authors(self, author_texts: list[str]) -> list[Author]:
+        lines = [line for text in author_texts for line in _split_trailing_author_name(text)]
         authors: list[Author] = []
         index = 0
-        while index < len(author_paragraphs):
-            full_name = author_paragraphs[index].text
+        while index < len(lines):
+            full_name = _clean_author_name(lines[index])
             index += 1
             detail_parts: list[str] = []
 
-            while index < len(author_paragraphs):
-                current = author_paragraphs[index].text
-                next_text = author_paragraphs[index + 1].text if index + 1 < len(author_paragraphs) else ""
-                if detail_parts and _looks_like_author_name(current) and _looks_like_author_detail(next_text):
-                    break
-                detail_parts.append(current)
+            while index < len(lines) and not _starts_author(lines, index):
+                detail_parts.append(lines[index])
                 index += 1
 
             if full_name and detail_parts:
@@ -173,7 +199,7 @@ class MetadataExtractor:
 
     def _find_header_citation_index(self, paragraphs: list[ParagraphBlock]) -> int | None:
         for index, paragraph in enumerate(paragraphs[:3]):
-            if VOLUME_PATTERN.search(paragraph.text):
+            if VOLUME_PATTERN.search(paragraph.text) or CITATION_PATTERN.search(paragraph.text):
                 return index
         return None
 
@@ -219,7 +245,7 @@ class MetadataExtractor:
         match = VOLUME_PATTERN.search(citation)
         if not match:
             return None, None, None
-        pages = match.group("pages").replace(" ", "")
+        pages = re.sub(r"\s*[-–—]\s*", "-", match.group("pages"))
         return match.group("volume"), match.group("issue"), pages
 
     def _extract_abstract_table(
@@ -306,25 +332,52 @@ def _parse_institution_country(details: str) -> tuple[str | None, str | None]:
 
 
 def _looks_like_author_name(value: str) -> bool:
-    normalized = normalize_for_match(value)
-    if not normalized or "@" in normalized or "orcid" in normalized or "," in normalized:
+    name = _clean_author_name(value)
+    normalized = normalize_for_match(name)
+    if not normalized or name.isupper() or _has_contact(name):
         return False
-    if any(term in normalized for term in ("universidad", "university", "instituto", "institute")):
+    if any(char in normalized for char in ",:;()[]") or any(char.isdigit() for char in normalized):
+        return False
+    if any(term in normalized for term in INSTITUTION_TERMS):
         return False
     return 2 <= len(normalized.split()) <= 6
 
 
+def _has_contact(value: str) -> bool:
+    normalized = normalize_for_match(value)
+    return "@" in normalized or "orcid" in normalized or "http" in normalized
+
+
 def _looks_like_author_detail(value: str) -> bool:
     normalized = normalize_for_match(value)
+    return _has_contact(value) or any(term in normalized for term in INSTITUTION_TERMS)
+
+
+def _starts_author(lines: list[str], index: int) -> bool:
     return (
-        "@" in normalized
-        or "orcid" in normalized
-        or "," in normalized
-        or "universidad" in normalized
-        or "university" in normalized
-        or "instituto" in normalized
-        or "institute" in normalized
+        index + 1 < len(lines)
+        and _looks_like_author_name(lines[index])
+        and _looks_like_author_detail(lines[index + 1])
+        and any(_has_contact(line) for line in lines[index + 1 : index + 3])
     )
+
+
+def _first_author_index(lines: list[str]) -> int | None:
+    return next((index for index in range(len(lines)) if _starts_author(lines, index)), None)
+
+
+def _clean_author_name(value: str) -> str:
+    return normalize_whitespace(AUTHOR_FOOTNOTE_PATTERN.sub("", value))
+
+
+def _split_trailing_author_name(text: str) -> list[str]:
+    if ")" not in text or not _looks_like_author_detail(text):
+        return [text]
+    detail, trailing = text.rsplit(")", 1)
+    trailing = trailing.strip()
+    if trailing and _looks_like_author_name(trailing):
+        return [f"{detail})", trailing]
+    return [text]
 
 
 def _assign_titles(

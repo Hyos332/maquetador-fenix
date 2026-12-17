@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from html import escape
 
 from app.models.article import ArticleTable, Figure, Section
-from app.services.captions import caption_html
+from app.services.captions import caption_html, is_caption
 from app.services.docx_numbering import ListInfo
 from app.services.docx_parser import (
     ParagraphBlock,
@@ -58,9 +58,10 @@ class SectionExtractor:
         figures_by_block = _figures_by_block_index(figures or [])
         tables_by_block = _tables_by_block_index(tables or [])
         caption_block_indexes = {
-            figure.caption_block_index
+            index
             for figure in figures or []
-            if figure.caption_block_index is not None
+            for index in (figure.caption_block_index, figure.caption_title_block_index)
+            if index is not None
         }
         captions_in_text_flow = {
             figure.caption_block_index
@@ -76,6 +77,12 @@ class SectionExtractor:
                 continue
 
             if current_title and block_index in figures_by_block:
+                if (
+                    isinstance(block, ParagraphBlock)
+                    and block.body_html
+                    and not is_caption(block.text)
+                ):
+                    current_html.append(f"<p>{block.body_html}</p>")
                 if isinstance(block, TableBlock):
                     before_table_text, after_table_text = _media_table_text(block)
                     current_html.extend(before_table_text)

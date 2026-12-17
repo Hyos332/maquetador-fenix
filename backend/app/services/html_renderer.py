@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from html import escape
 from pathlib import Path
 
@@ -34,7 +35,6 @@ class IntermediateHtmlRenderer:
         figure_groups = _figure_groups(article.figures)
         tables_by_number = {table.number: table for table in article.tables}
         rendered_groups: set[str] = set()
-        figure_label = "Figure" if article.language == ArticleLanguage.ENGLISH else "Figura"
 
         sections_with_hr = []
         for section in article.sections:
@@ -46,7 +46,6 @@ class IntermediateHtmlRenderer:
                 tables_by_number,
                 rendered_groups,
                 journal,
-                figure_label,
             )
             sections_with_hr.append(section_html)
         
@@ -146,7 +145,6 @@ class IntermediateHtmlRenderer:
         tables_by_number,
         rendered_groups: set[str],
         journal: JournalConfig,
-        figure_label: str,
     ) -> str:
         html_content = self._replace_figure_placeholders(
             html_content,
@@ -154,22 +152,20 @@ class IntermediateHtmlRenderer:
             figure_groups,
             rendered_groups,
             journal,
-            figure_label,
         )
         html_content = self._replace_table_placeholders(html_content, tables_by_number)
         return f'<div>\n<p class="title">{escape(title)}</p>\n{html_content}\n</div>'
 
-    def _render_figure(self, figure: Figure, journal: JournalConfig, figure_label: str) -> str:
-        caption = figure.caption or f"{figure_label} {figure.number}"
+    def _render_figure(self, figure: Figure, journal: JournalConfig, show_caption: bool) -> str:
         image_html = (
             '<div class="center-text">'
-            f'<img src="{escape(figure.output_filename)}" alt="{escape(caption)}" '
+            f'<img src="{escape(figure.output_filename)}" alt="{escape(figure.caption or "")}" '
             f'style="{escape(journal.image_style.html_style)}">'
             "</div>"
         )
-        if figure.caption_precedes_image:
+        if not show_caption or not figure.caption or figure.caption_precedes_image:
             return image_html
-        return f"{caption_html(caption)}\n{image_html}"
+        return f"{caption_html(figure.caption)}\n{image_html}"
 
     def _render_figure_group(self, figures: list[Figure]) -> str:
         sorted_figures = sorted(
@@ -232,8 +228,9 @@ class IntermediateHtmlRenderer:
         figure_groups: dict[str, list[Figure]],
         rendered_groups: set[str],
         journal: JournalConfig,
-        figure_label: str,
     ) -> str:
+        caption_owners = _caption_owner_numbers(figures_by_number.values())
+
         def replace(match: re.Match[str]) -> str:
             figure = figures_by_number.get(int(match.group(1)))
             if not figure:
@@ -243,7 +240,7 @@ class IntermediateHtmlRenderer:
                     return ""
                 rendered_groups.add(figure.group_id)
                 return self._render_figure_group(figure_groups.get(figure.group_id, [figure]))
-            return self._render_figure(figure, journal, figure_label)
+            return self._render_figure(figure, journal, figure.number in caption_owners)
 
         return FIGURE_PLACEHOLDER_PATTERN.sub(replace, html_content)
 
@@ -252,7 +249,7 @@ class IntermediateHtmlRenderer:
             table = tables_by_number.get(int(match.group(1)))
             if not table or not table.output_filename:
                 return ""
-            alt = escape(table.caption or f"Tabla {table.number}")
+            alt = escape(table.caption or "")
             return (
                 '<div class="center-text table-image">'
                 f'<img src="{escape(table.output_filename)}" alt="{alt}" '
@@ -349,6 +346,14 @@ def _group_caption(figures: list[Figure]) -> str | None:
         if first_part.casefold().startswith(("figura ", "figure ")):
             return first_part
     return None
+
+
+def _caption_owner_numbers(figures: Iterable[Figure]) -> set[int]:
+    owners: dict[tuple[int | None, str], int] = {}
+    for figure in sorted(figures, key=lambda item: item.number):
+        if figure.caption:
+            owners.setdefault((figure.block_index, figure.caption), figure.number)
+    return set(owners.values())
 
 
 def _subcaption(figure: Figure) -> str | None:

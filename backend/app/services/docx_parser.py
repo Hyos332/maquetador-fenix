@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import escape
 from pathlib import Path
 from typing import Iterable
@@ -28,10 +28,19 @@ NS = {
 
 
 @dataclass(frozen=True)
+class ImageCrop:
+    left: float
+    top: float
+    right: float
+    bottom: float
+
+
+@dataclass(frozen=True)
 class ImageRelationship:
     relationship_id: str
     target: str
     package_path: str
+    crop: ImageCrop | None = None
 
 
 @dataclass(frozen=True)
@@ -49,6 +58,7 @@ class ParagraphBlock:
     chart_relationship_ids: tuple[str, ...] = ()
     html: str = ""
     list_info: ListInfo | None = None
+    body_html: str = ""
 
 
 @dataclass(frozen=True)
@@ -109,7 +119,10 @@ class DocxParser:
         docx_path = docx_path.expanduser().resolve()
         with ZipFile(docx_path) as archive:
             document_root = etree.fromstring(archive.read("word/document.xml"))
-            relationships = self._read_image_relationships(archive)
+            relationships = _with_image_crops(
+                self._read_image_relationships(archive),
+                document_root,
+            )
             chart_relationships = self._read_chart_relationships(archive)
             styles_root = _read_part(archive, "word/styles.xml")
             context = _DocxContext(
@@ -235,6 +248,11 @@ class DocxParser:
             chart_relationship_ids=chart_ids,
             html=paragraph_inline_html(paragraph, context.styles) if text else "",
             list_info=list_info if text else None,
+            body_html=(
+                paragraph_inline_html(paragraph, context.styles, body_text_only=True)
+                if text and (image_ids or chart_ids)
+                else ""
+            ),
         )
 
     def _parse_table(
@@ -333,6 +351,39 @@ class DocxParser:
             tag = etree.QName(element).localname
             parts.append(element.text or "" if tag == "t" else " ")
         return clean_word_text("".join(parts))
+
+
+def _with_image_crops(
+    relationships: dict[str, ImageRelationship],
+    document_root: etree._Element,
+) -> dict[str, ImageRelationship]:
+    cropped = dict(relationships)
+    for blip in document_root.xpath("//a:blip[@r:embed]", namespaces=NS):
+        relationship = cropped.get(blip.get(f"{{{OFFICE_REL_NS}}}embed", ""))
+        if relationship is None or relationship.crop is not None:
+            continue
+        crop = _image_crop(blip.getparent().find("a:srcRect", NS))
+        if crop is not None:
+            cropped[relationship.relationship_id] = replace(relationship, crop=crop)
+    return cropped
+
+
+def _image_crop(source_rect: etree._Element | None) -> ImageCrop | None:
+    if source_rect is None:
+        return None
+    left, top, right, bottom = (
+        _crop_fraction(source_rect.get(side)) for side in ("l", "t", "r", "b")
+    )
+    if not any((left, top, right, bottom)) or left + right >= 1 or top + bottom >= 1:
+        return None
+    return ImageCrop(left=left, top=top, right=right, bottom=bottom)
+
+
+def _crop_fraction(value: str | None) -> float:
+    try:
+        return max(int(value or 0), 0) / 100000
+    except ValueError:
+        return 0.0
 
 
 def _read_part(archive: ZipFile, name: str) -> etree._Element | None:

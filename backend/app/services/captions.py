@@ -9,6 +9,10 @@ CAPTION_LABEL_PATTERN = re.compile(
 )
 CAPTION_SEPARATORS = ".:-–—|"
 FIGURE_LABEL_PREFIXES = ("figura", "figure", "fig.")
+NOTE_PATTERN = re.compile(
+    r"^(?:nota|note|notas|notes|fuente|source|elaboraci[oó]n propia)\b",
+    re.IGNORECASE,
+)
 
 
 def split_caption(text: str) -> tuple[str, str] | None:
@@ -28,6 +32,10 @@ def is_caption(text: str, figures_only: bool = False) -> bool:
     if parts is None:
         return False
     return not figures_only or parts[0].casefold().startswith(FIGURE_LABEL_PREFIXES)
+
+
+def is_note(text: str) -> bool:
+    return bool(NOTE_PATTERN.match(text.strip()))
 
 
 def caption_html(text: str) -> str:

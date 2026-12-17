@@ -12,6 +12,10 @@ NS = {"w": WORD_NS}
 FALSE_TOGGLE_VALUES = {"0", "false", "off", "none"}
 VERTICAL_ALIGNMENTS = {"superscript", "subscript"}
 TEXT_NODES_XPATH = ".//w:t | .//w:tab | .//w:br | .//w:cr"
+BODY_TEXT_NODES_XPATH = (
+    "(.//w:t | .//w:tab | .//w:br | .//w:cr)"
+    "[not(ancestor::w:drawing) and not(ancestor::w:pict) and not(ancestor::w:txbxContent)]"
+)
 
 
 @dataclass(frozen=True)
@@ -119,11 +123,16 @@ def paragraph_alignment(paragraph: etree._Element) -> str:
     return ""
 
 
-def paragraph_inline_html(paragraph: etree._Element, resolver: StyleResolver) -> str:
+def paragraph_inline_html(
+    paragraph: etree._Element,
+    resolver: StyleResolver,
+    body_text_only: bool = False,
+) -> str:
     style_id = paragraph_style_id(paragraph)
     formats: dict[etree._Element | None, RunFormat] = {}
     segments: list[tuple[str, RunFormat]] = []
-    for node in paragraph.xpath(TEXT_NODES_XPATH, namespaces=NS):
+    text_nodes_xpath = BODY_TEXT_NODES_XPATH if body_text_only else TEXT_NODES_XPATH
+    for node in paragraph.xpath(text_nodes_xpath, namespaces=NS):
         text = node.text or "" if etree.QName(node).localname == "t" else " "
         run = node.getparent()
         if run is None or etree.QName(run).localname != "r":
